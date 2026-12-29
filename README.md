@@ -1,28 +1,41 @@
-# Clinic WhatsApp system (version 1)
+# Clinic WhatsApp system
 
-Hosted on Vercel (app) and Supabase (Postgres and scheduled jobs).
+Patients book, reschedule, cancel and join a waitlist on WhatsApp. Staff use a web dashboard at `/staff`.
+FastAPI on Vercel, Postgres and scheduled jobs on Supabase, React dashboard with no build step.
 
-## Deploy
-1. Run `supabase/migrations/001_schema.sql` on your Supabase project.
-2. Import this repository into Vercel and add the variables from `.env.example`.
+## First-time setup
+1. Run `supabase/migrations/002_full_system.sql` on your Supabase project.
+2. Import the repository into Vercel and add the variables from `.env.example`.
 3. Run `supabase/schedule.sql` with your app URL and CRON_SECRET filled in.
+4. Open `/staff`, sign in as `admin` with STAFF_PASSWORD, then change the password.
+5. In Settings: clinic details, doctors and fees, weekly schedule, staff logins. Nothing can be booked until a schedule exists.
 
-Staff page: /staff (any username, your STAFF_PASSWORD).
-
-## Run locally
-    pip install -r requirements.txt
-    cp .env.example .env    # then fill it in
-    uvicorn app:app --port 8000
-
-## Connect WhatsApp
+## WhatsApp
 1. At developers.facebook.com create a Business app and add WhatsApp.
-2. Copy the access token, phone number ID, app secret and the API version shown in the sample request (like vNN.0) into .env. The first token is temporary; create a permanent system user token before going live.
-3. Use your Vercel address (HTTPS is built in).
-4. Set the webhook to https://YOUR-DOMAIN/webhook with your VERIFY_TOKEN and subscribe to "messages".
-5. Create a Utility template named appointment_reminder, language English (en):
-   "Hello {{1}}, this is a reminder of your appointment on {{2}} with {{3}}. Send Hi to view or cancel it."
-6. Add a payment method and send "Hi" to the number.
+2. Put the permanent system-user token, phone number ID, app secret and API version (vNN.0) in Vercel.
+3. Set the webhook to `https://YOUR-DOMAIN/webhook` with your VERIFY_TOKEN and subscribe to "messages".
+4. Create these Utility templates, language English (en). Buttons are quick replies, in the order shown.
 
-For the daily report with Gmail, use an app password as SMTP_PASS.
+| Name | Body | Buttons |
+|---|---|---|
+| appointment_reminder | Hello {{1}}, a reminder of your appointment on {{2}} with {{3}}. | Confirm, Reschedule, Cancel |
+| appointment_soon | Hello {{1}}, your appointment on {{2}} with {{3}} is coming up soon. | none |
+| appointment_confirmed | Hello {{1}}, your appointment on {{2}} with {{3}} is booked. | Reschedule, Cancel |
+| appointment_cancelled | Sorry {{1}}, your appointment on {{2}} with {{3}} was cancelled by the clinic. | Pick a new slot |
+| missed_appointment | Hello {{1}}, you missed your appointment on {{2}} with {{3}}. | Book again |
+| follow_up | Hello {{1}}, your follow-up with {{2}} is due. | Book |
+| waitlist_offer | A slot with {{1}} on {{2}} is free. It is held for you for 15 minutes. | Book it, No thanks |
 
-Back up the Supabase database regularly. It holds patient data.
+Meta may classify follow_up, missed_appointment or waitlist_offer as Marketing, which is priced differently.
+
+## Roles
+- **Receptionist:** appointments, walk-ins, patients, chats, billing. Cannot see visit notes.
+- **Doctor:** own schedule and patients, visit notes, block own time.
+- **Admin:** everything, plus settings, logins and reports.
+
+## Tests
+    TEST_DATABASE_URL=postgresql://... python tests/test_system.py
+Use an empty database with `002_full_system.sql` applied. Never point this at real data.
+
+## Not covered yet
+Hindi and Marathi, editing templates from the dashboard, automatic backups, and a legal review against the DPDP Act.

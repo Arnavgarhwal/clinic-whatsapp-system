@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Clinic desk</title>
+<style>
+:root{color-scheme:light dark;--line:#8885;--accent:#12806a}
+*{box-sizing:border-box}
+body{font:15px/1.45 system-ui,sans-serif;margin:0}
+header{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;padding:.6rem 1rem;border-bottom:4px solid var(--accent)}
+header b{margin-right:1rem;font-size:1.1rem}
+main{max-width:70rem;margin:auto;padding:1rem}
+button,input,select,textarea{font:inherit;padding:.35rem .6rem;border-radius:6px;border:1px solid var(--line);background:Canvas;color:CanvasText}
+button{cursor:pointer}
+button.on,button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.danger{color:#c0392b}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:.45rem .5rem;border-bottom:1px solid var(--line);vertical-align:top}
+.row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:end;margin:.5rem 0}
+.row label{display:flex;flex-direction:column;font-size:.8rem;gap:.15rem}
+.card{border:1px solid var(--line);border-radius:10px;padding:.8rem 1rem;margin:.8rem 0}
+.tag{font-size:.75rem;border:1px solid var(--line);border-radius:99px;padding:0 .5rem;white-space:nowrap}
+.tag.urgent{background:#c0392b;color:#fff}
+.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:1rem}
+.week{display:grid;grid-template-columns:repeat(7,minmax(7.5rem,1fr));gap:.4rem;overflow-x:auto}
+.week>div{border:1px solid var(--line);border-radius:8px;padding:.4rem;min-height:8rem}
+.msg{padding:.35rem .6rem;border-radius:8px;border:1px solid var(--line);margin:.25rem 0;max-width:80%;white-space:pre-wrap;overflow-wrap:anywhere}
+.msg.out{margin-left:auto;border-color:var(--accent)}
+.stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(11rem,1fr));gap:.6rem}
+.stats div{border:1px solid var(--line);border-radius:10px;padding:.6rem}
+.stats strong{display:block;font-size:1.6rem}
+#error{position:fixed;bottom:1rem;left:1rem;right:1rem;background:#c0392b;color:#fff;padding:.7rem 1rem;border-radius:8px;cursor:pointer}
+@media(max-width:700px){.cols{grid-template-columns:1fr}}
+</style>
+<div id="root">Loading...</div>
+<div id="error" hidden></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js" crossorigin></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://cdn.jsdelivr.net/npm/htm@3.1.1/dist/htm.umd.js" crossorigin></script>
+<script>
+const {useState, useEffect, useCallback} = React;
+const html = htm.bind(React.createElement);
+
+function fail(message) {
+  const el = document.getElementById('error');
+  el.textContent = message; el.hidden = false;
+  el.onclick = () => el.hidden = true;
+  clearTimeout(fail.t); fail.t = setTimeout(() => el.hidden = true, 6000);
+}
+async function api(path, body, method) {
+  const r = await fetch('/api' + path, {method: method || (body ? 'POST' : 'GET'),
+    headers: body ? {'Content-Type': 'application/json'} : {}, body: body && JSON.stringify(body)});
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 401 && path !== '/login') { location.reload(); }
+  if (!r.ok) {
+    const d = data.detail;
+    const msg = Array.isArray(d) ? d.map(e => e.loc.slice(1).join('.') + ': ' + e.msg).join('; ') : d || 'Something went wrong';
+    fail(msg); throw new Error(msg);
+  }
+  return data;
+}
+function useLoad(path, every) {
+  const [data, setData] = useState(null);
+  const load = useCallback(() => path ? api(path).then(setData).catch(() => {}) : Promise.resolve(), [path]);
+  useEffect(() => {
+    setData(null); load();
+    if (every) { const t = setInterval(load, every); return () => clearInterval(t); }
+  }, [load]);
+  return [data, load];
+}
+/* A form whose values are read on submit; empty fields are sent as null. */
+function Form({onSubmit, label, children}) {
+  const [busy, setBusy] = useState(false);
+  return html`<form className="row" onSubmit=${async e => {
+    e.preventDefault(); const form = e.target; const data = {};
+    new FormData(form).forEach((v, k) => data[k] = v === '' ? null : v);
+    form.querySelectorAll('input[type=checkbox]').forEach(c => data[c.name] = c.checked);
+    setBusy(true);
+    try { await onSubmit(data); form.reset(); } catch (_) {} finally { setBusy(false); }
+  }}>${children}<button className="primary" disabled=${busy}>${label}</button></form>`;
+}
+const F = ({label, name, ...rest}) => html`<label>${label}<input name=${name} ...${rest} /></label>`;
+const S = ({label, name, options, ...rest}) => html`<label>${label}<select name=${name} ...${rest}>
+  ${options.map(([v, t]) => html`<option key=${v} value=${v}>${t}</option>`)}</select></label>`;
+const Table = ({head, rows, empty}) => html`<div className="tablewrap"><table>
+  <thead><tr>${head.map(h => html`<th key=${h}>${h}</th>`)}</tr></thead>
+  <tbody>${rows.length ? rows : html`<tr><td colSpan=${head.length}>${empty}</td></tr>`}</tbody></table></div>`;
+const when = s => s ? s.replace('T', ' ').slice(0, 16) : '';
+const tel = p => /^\d+$/.test(p) ? '+' + p : 'no phone';
+const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const addDays = (d, n) => { const x = new Date(d + 'T00:00:00Z'); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); };
+
+function SlotPicker({doctorId, today, value, onChange}) {
+  const [day, setDay] = useState(today);
+  const [slots] = useLoad(doctorId && day ? `/slots?doctor_id=${doctorId}&day=${day}` : null);
+  return html`<label>Date<input type="date" value=${day} onChange=${e => { setDay(e.target.value); onChange(''); }} /></label>
+    <label>Free slot<select value=${value} onChange=${e => onChange(e.target.value)}>
+      <option value="">${slots && !slots.length ? 'No free slots' : 'Choose'}</option>
+      ${(slots || []).map(s => html`<option key=${s} value=${s}>${s.slice(11)}</option>`)}</select></label>`;
+}
+
+function BookingForm({cfg, onDone}) {
+  const active = cfg.doctors.filter(d => d.active);
+  const [doctor, setDoctor] = useState(active[0]?.id || '');
+  const [slot, setSlot] = useState('');
+  const [other, setOther] = useState(cfg.today + 'T10:00');
+  const [override, setOverride] = useState(false);
+  const [search, setSearch] = useState('');
+  const [patient, setPatient] = useState('');
+  const [found] = useLoad(search.length > 1 ? '/patients?search=' + encodeURIComponent(search) : null);
+  if (!active.length) return html`<p>Add a doctor and schedule in Settings first.</p>`;
+  return html`<${Form} label="Book" onSubmit=${async d => {
+      const start = override ? other : slot;
+      if (!start) { fail('Choose a slot'); throw new Error(); }
+      const body = {doctor_id: Number(doctor), start, walk_in: d.walk_in, override};
+      if (patient) body.patient_id = Number(patient);
+      else body.patient = {name: d.name || '', phone: (d.phone || '').replace(/\D/g, ''), age: d.age, consent: d.consent};
+      await api('/appts', body); setSlot(''); setPatient(''); setSearch(''); onDone();
+    }}>
+    <label>Doctor<select value=${doctor} onChange=${e => { setDoctor(e.target.value); setSlot(''); }}>
+      ${active.map(d => html`<option key=${d.id} value=${d.id}>${d.name}</option>`)}</select></label>
+    ${override
+      ? html`<label>Any date and time<input type="datetime-local" value=${other} onChange=${e => setOther(e.target.value.slice(0, 16))} /></label>`
+      : html`<${SlotPicker} doctorId=${doctor} today=${cfg.today} value=${slot} onChange=${setSlot} />`}
+    <label>Override rules<input type="checkbox" checked=${override} onChange=${e => setOverride(e.target.checked)} /></label>
+    <label>Find patient<input value=${search} placeholder="name or phone" onChange=${e => { setSearch(e.target.value); setPatient(''); }} /></label>
+    <label>Patient<select value=${patient} onChange=${e => setPatient(e.target.value)}>
+      <option value="">New patient</option>
+      ${(found || []).map(p => html`<option key=${p.id} value=${p.id}>${p.name} (${p.phone})</option>`)}</select></label>
+    ${!patient && html`<${F} label="Name" name="name" /><${F} label="Phone with country code" name="phone" placeholder="91XXXXXXXXXX" />
+      <${F} label="Age" name="age" type="number" min="0" max="120" />
+      <label>Agreed to messages<input type="checkbox" name="consent" /></label>`}
+    <label>Walk-in<input type="checkbox" name="walk_in" /></label>
+  <//>`;
+}
+
+function BlockForm({cfg, me, onDone}) {
+  const doctors = me.role === 'doctor' ? cfg.doctors.filter(d => d.id === me.doctor_id).map(d => [d.id, d.name])
+    : [['', 'Whole clinic'], ...cfg.doctors.map(d => [d.id, d.name])];
+  return html`<${Form} label="Block" onSubmit=${async d => {
+      const body = {...d, reason: d.reason || '', doctor_id: d.doctor_id ? Number(d.doctor_id) : null};
+      const {affected} = await api('/blocks/check', body);
+      if (affected && !confirm(`${affected} booked appointment(s) will be cancelled and the patients messaged. Continue?`)) return;
+      await api('/blocks', body); onDone();
+    }}>
+    <${S} label="Who" name="doctor_id" options=${doctors} />
+    <${F} label="Date" name="day" type="date" defaultValue=${cfg.today} required />
+    <${F} label="From (empty = all day)" name="start_time" type="time" />
+    <${F} label="To" name="end_time" type="time" />
+    <${F} label="Reason" name="reason" />
+  <//>`;
+}
+
+function Actions({a, me, reload, cfg}) {
+  const [moving, setMoving] = useState(false);
+  const [slot, setSlot] = useState('');
+  const set = async status => {
+    if (status === 'cancelled' && !confirm('Cancel this appointment and tell the patient?')) return;
+    try { await api(`/appts/${a.id}/status`, {status}); reload(); } catch (_) {}
+  };
+  const open = ['booked', 'confirmed'].includes(a.status);
+  const desk = me.role !== 'doctor';
+  return html`<div className="row">
+    ${desk && (open || a.status === 'noshow') && html`<button onClick=${() => set('checked_in')}>Check in</button>`}
+    ${a.status === 'checked_in' && html`<button onClick=${() => set('completed')}>Complete</button>`}
+    ${desk && open && html`<button onClick=${() => set('noshow')}>No-show</button>`}
+    ${desk && (open || a.status === 'checked_in') && html`<button onClick=${() => setMoving(!moving)}>Move</button>
+      <button className="danger" onClick=${() => set('cancelled')}>Cancel</button>`}
+    ${moving && html`<${SlotPicker} doctorId=${a.doctor_id} today=${a.start.slice(0, 10)} value=${slot} onChange=${setSlot} />
+      <button className="primary" disabled=${!slot} onClick=${async () => {
+        try { await api(`/appts/${a.id}/move`, {start: slot}); setMoving(false); reload(); } catch (_) {} }}>Move here</button>`}
+  </div>`;
+}
+
+function Today({cfg, me, reloadCfg}) {
+  const [day, setDay] = useState(cfg.today);
+  const [rows, reload] = useLoad('/appts?day=' + day, 20000);
+  const [waiting] = useLoad(me.role === 'doctor' ? null : '/waitlist', 30000);
+  return html`
+    <div className="row"><label>Date<input type="date" value=${day} onChange=${e => e.target.value && setDay(e.target.value)} /></label></div>
+    ${cfg.doctors.filter(d => (rows || []).some(a => a.doctor_id === d.id)).map(d => html`<div className="card" key=${d.id}>
+      <h3>${d.name}</h3>
+      <${Table} head=${['Time', 'Patient', 'Status', '']} empty="No appointments"
+        rows=${rows.filter(a => a.doctor_id === d.id).map(a => html`<tr key=${a.id}>
+          <td>${a.start.slice(11)}</td><td>${a.patient}${a.age != null ? `, ${a.age}` : ''}<br /><small>${tel(a.phone)}</small></td>
+          <td><span className="tag">${a.status.replace('_', ' ')}</span> <small>${a.source}</small></td>
+          <td><${Actions} a=${a} me=${me} cfg=${cfg} reload=${reload} /></td></tr>`)} />
+    </div>`)}
+    ${rows && !rows.length && html`<p>No appointments on this day.</p>`}
+    ${me.role !== 'doctor' && html`<div className="card"><h3>New appointment or walk-in</h3><${BookingForm} cfg=${cfg} onDone=${reload} /></div>`}
+    <div className="card"><h3>Block time or add a holiday</h3><${BlockForm} cfg=${cfg} me=${me} onDone=${() => { reload(); reloadCfg(); }} />
+      <${Table} head=${['Date', 'Time', 'Who', 'Reason', '']} empty="Nothing blocked"
+        rows=${cfg.blocks.map(b => html`<tr key=${b.id}><td>${b.day}</td><td>${b.start_time ? `${b.start_time} to ${b.end_time || 'end'}` : 'All day'}</td>
+          <td>${cfg.doctors.find(d => d.id === b.doctor_id)?.name || 'Clinic'}</td><td>${b.reason}</td>
+          <td><button onClick=${async () => { await api('/blocks/' + b.id, null, 'DELETE'); reloadCfg(); }}>Remove</button></td></tr>`)} /></div>
+    ${waiting?.length ? html`<div className="card"><h3>Waitlist</h3><${Table} head=${['Patient', 'Doctor', 'Dates', 'Time', 'State']} empty=""
+      rows=${waiting.map(w => html`<tr key=${w.id}><td>${w.patient}</td><td>${w.doctor}</td><td>${w.date_from} to ${w.date_to}</td><td>${w.time_pref}</td><td>${w.status}</td></tr>`)} /></div>` : null}`;
+}
+
+function Calendar({cfg, me, reloadCfg}) {
+  const [start, setStart] = useState(cfg.today);
+  const [view, setView] = useState('week');
+  const [picked, setPicked] = useState(null);
+  const n = view === 'week' ? 7 : 1;
+  const [rows, reload] = useLoad(`/appts?day=${start}&days=${n}`, 30000);
+  const current = (rows || []).find(a => a.id === picked);
+  return html`<div className="row">
+      <button onClick=${() => setStart(addDays(start, -n))}>Previous</button>
+      <input type="date" value=${start} onChange=${e => e.target.value && setStart(e.target.value)} />
+      <button onClick=${() => setStart(addDays(start, n))}>Next</button>
+      ${['day', 'week'].map(v => html`<button key=${v} className=${view === v ? 'on' : ''} onClick=${() => setView(v)}>${v}</button>`)}
+    </div>
+    <div className=${view === 'week' ? 'week' : ''}>${Array.from({length: n}, (_, i) => addDays(start, i)).map(d => html`<div key=${d} className="card">
+      <b>${DAYS[(new Date(d + 'T00:00:00Z').getUTCDay() + 6) % 7]} ${d.slice(5)}</b>
+      ${(rows || []).filter(a => a.start.startsWith(d) && a.status !== 'cancelled').map(a => html`<div key=${a.id}>
+        <button className=${picked === a.id ? 'on' : ''} style=${{width: '100%', textAlign: 'left', marginTop: '.25rem'}} onClick=${() => setPicked(a.id)}>
+        ${a.start.slice(11)} ${a.patient}<br /><small>${a.doctor}, ${a.status.replace('_', ' ')}</small></button></div>`)}
+    </div>`)}</div>
+    ${current && html`<div className="card"><b>${current.patient}</b>, ${when(current.start)} with ${current.doctor}
+      <${Actions} key=${current.id} a=${current} me=${me} cfg=${cfg} reload=${reload} /></div>`}
+    ${me.role !== 'doctor' && html`<div className="card"><h3>Add appointment</h3><${BookingForm} cfg=${cfg} onDone=${reload} /></div>`}`;
+}
+
+function VisitForm({v, onDone}) {
+  return html`<${Form} label="Save note" onSubmit=${async d => { await api('/visits/' + v.id, {notes: d.notes || '', follow_up_date: d.follow_up_date}, 'PUT'); onDone(); }}>
+    <label style=${{flex: 1}}>Notes<textarea name="notes" rows="2" defaultValue=${v.notes || ''}></textarea></label>
+    <${F} label="Follow-up date" name="follow_up_date" type="date" defaultValue=${v.follow_up_date || ''} /><//>`;
+}
+
+function Patients({me}) {
+  const [search, setSearch] = useState('');
+  const [id, setId] = useState(null);
+  const [list, reloadList] = useLoad('/patients?search=' + encodeURIComponent(search));
+  const [p, reload] = useLoad(id ? '/patients/' + id : null);
+  return html`<div className="cols"><div>
+      <input placeholder="Search name or phone" value=${search} onChange=${e => setSearch(e.target.value)} />
+      <${Table} head=${['Patient', 'Phone']} empty="No patients"
+        rows=${(list || []).map(x => html`<tr key=${x.id}><td><button className=${id === x.id ? 'on' : ''} onClick=${() => setId(x.id)}>${x.name}</button></td><td>${tel(x.phone)}</td></tr>`)} />
+      ${me.role !== 'doctor' && html`<${Form} label="Add patient" onSubmit=${async d => {
+          await api('/patients', {...d, name: d.name || '', phone: (d.phone || '').replace(/\D/g, '')}); reloadList(); }}>
+        <${F} label="Name" name="name" required /><${F} label="Phone with country code" name="phone" required />
+        <${F} label="Age" name="age" type="number" /><label>Agreed to messages<input type="checkbox" name="consent" /></label><//>`}
+    </div><div>${p && html`
+      <h2>${p.name}</h2><p>${tel(p.phone)}${p.age != null ? `, age ${p.age}` : ''}. Registered ${p.created.slice(0, 10)}.</p>
+      <p>Consent: ${p.consents[0] ? `${p.consents[0].status} (${p.consents[0].source}, ${p.consents[0].ts.slice(0, 10)})` : 'none recorded'}.
+        Reminders ${p.contact?.optout_reminders ? 'off' : 'on'}.</p>
+      ${me.role !== 'doctor' && html`<${Form} key=${p.id} label="Correct details" onSubmit=${async d => { await api('/patients/' + p.id, d, 'PUT'); reload(); reloadList(); }}>
+        <${F} label="Name" name="name" defaultValue=${p.name} required /><${F} label="Age" name="age" type="number" defaultValue=${p.age ?? ''} /><//>`}
+      <h3>Visit history</h3>
+      ${p.visits.map(v => html`<div className="card" key=${v.id}><b>${when(v.start)}</b> with ${v.doctor} <span className="tag">${v.status.replace('_', ' ')}</span>
+        ${(me.role === 'admin' || (me.role === 'doctor' && v.doctor_id === me.doctor_id)) ? html`<${VisitForm} v=${v} onDone=${reload} />`
+          : html`<div>${v.notes || ''}${v.follow_up_date ? ` Follow-up: ${v.follow_up_date}` : ''}</div>`}</div>`)}
+      ${me.role === 'admin' && html`<button className="danger" onClick=${async () => {
+        if (confirm('Erase this patient\'s name, phone and chats? This cannot be undone.')) { await api('/patients/' + p.id, null, 'DELETE'); setId(null); reloadList(); } }}>Erase patient data</button>`}`}
+    </div></div>`;
+}
+
+function Inbox() {
+  const [phone, setPhone] = useState(null);
+  const [list, reloadList] = useLoad('/inbox', 10000);
+  const [chat, reload] = useLoad(phone ? '/chat/' + phone : null, 5000);
+  const [failed] = useLoad('/failed', 30000);
+  const toggle = async paused => { await api(`/chat/${phone}/bot`, {paused}); reload(); reloadList(); };
+  return html`<div className="cols"><div>
+      ${(list || []).map(c => html`<div key=${c.phone} className="card" style=${{cursor: 'pointer'}} onClick=${() => setPhone(c.phone)}>
+        <b>${c.names || '+' + c.phone}</b> ${c.urgent && html`<span className="tag urgent">URGENT</span>`} ${c.paused && html`<span className="tag">with staff</span>`}
+        <div><small>${(c.last || '').slice(0, 80)}</small></div></div>`)}
+      ${list && !list.length && html`<p>No chats yet.</p>`}
+    </div><div>${chat && html`
+      <h3>+${phone}</h3>
+      <div className="row">${chat.paused ? html`<button onClick=${() => toggle(false)}>Return to bot</button>` : html`<button onClick=${() => toggle(true)}>Take over</button>`}</div>
+      ${chat.messages.map(m => html`<div key=${m.id} className=${'msg ' + m.direction}>${m.body}<br /><small>${when(m.ts)} ${m.direction === 'out' ? m.status : ''}</small></div>`)}
+      ${chat.open ? html`<${Form} label="Send" onSubmit=${async d => { await api(`/chat/${phone}/send`, {text: d.text || ''}); reload(); reloadList(); }}>
+          <input name="text" style=${{flex: 1}} placeholder="Reply" required maxLength="1000" /><//>`
+        : html`<p>The 24-hour reply window is closed. Please call the patient.</p>`}`}
+    </div></div>
+    ${failed?.length ? html`<div className="card"><h3>Messages that failed</h3><${Table} head=${['Time', 'Phone', 'Message']} empty=""
+      rows=${failed.map(m => html`<tr key=${m.id}><td>${when(m.ts)}</td><td>+${m.phone}</td><td>${m.body}</td></tr>`)} /></div>` : null}`;
+}
+
+function Billing({cfg}) {
+  const [rows, reload] = useLoad('/invoices');
+  const [search, setSearch] = useState('');
+  const [found] = useLoad(search.length > 1 ? '/patients?search=' + encodeURIComponent(search) : null);
+  return html`<div className="card"><h3>New invoice</h3>
+      <div className="row"><label>Find patient<input value=${search} onChange=${e => setSearch(e.target.value)} /></label></div>
+      <${Form} label="Create invoice" onSubmit=${async d => {
+          await api('/invoices', {patient_id: Number(d.patient_id), description: d.description || 'Consultation', amount: Number(d.amount)}); reload(); }}>
+        <${S} label="Patient" name="patient_id" required options=${found?.length ? found.map(p => [p.id, `${p.name} (${p.phone})`]) : [['', 'Search above first']]} />
+        <${F} label="For" name="description" defaultValue="Consultation" />
+        <${F} label="Amount (Rs)" name="amount" type="number" step="0.01" min="1" required defaultValue=${Number(cfg.doctors[0]?.fee) || ''} /><//></div>
+    <${Table} head=${['No.', 'Patient', 'For', 'Amount', 'Payment']} empty="No invoices yet"
+      rows=${(rows || []).map(i => html`<tr key=${i.id}><td>${i.id}</td><td>${i.patient}</td><td>${i.description}</td><td>Rs ${i.amount}</td><td>
+        ${i.status === 'paid' ? html`${i.payment_mode} <a href=${`/api/invoices/${i.id}/receipt`} target="_blank">Receipt</a>`
+          : ['cash', 'upi', 'card'].map(mode => html`<button key=${mode} onClick=${async () => { await api(`/invoices/${i.id}/pay`, {mode}); reload(); }}>${mode}</button>`)}
+      </td></tr>`)} />`;
+}
+
+function Settings({cfg, reloadCfg}) {
+  const [users, reloadUsers] = useLoad('/users');
+  const s = cfg.settings;
+  const save = fn => async d => { await fn(d); reloadCfg(); };
+  return html`<div className="card"><h3>Clinic</h3><${Form} key=${JSON.stringify(s)} label="Save" onSubmit=${save(d => api('/settings', {...d,
+        address: d.address || '', timings: d.timings || '', services: d.services || ''}, 'PUT'))}>
+      <${F} label="Name" name="clinic_name" defaultValue=${s.clinic_name} /><${F} label="Address" name="address" defaultValue=${s.address} size="40" />
+      <${F} label="Timings shown to patients" name="timings" defaultValue=${s.timings} size="30" /><${F} label="Services" name="services" defaultValue=${s.services} size="30" />
+      <${F} label="Book up to (days ahead)" name="booking_days" type="number" defaultValue=${s.booking_days} />
+      <${F} label="Patient changes allowed until (hours before)" name="cutoff_hours" type="number" step="0.5" defaultValue=${s.cutoff_hours} /><//></div>
+    <div className="card"><h3>Doctors and fees</h3>
+      ${cfg.doctors.map(d => html`<${Form} key=${JSON.stringify(d)} label="Save" onSubmit=${save(v => api('/doctors/' + d.id, {...v, speciality: v.speciality || '', fee: Number(v.fee || 0)}, 'PUT'))}>
+        <${F} label="Name" name="name" defaultValue=${d.name} maxLength="24" /><${F} label="Speciality / service" name="speciality" defaultValue=${d.speciality} />
+        <${F} label="Fee (Rs)" name="fee" type="number" defaultValue=${Number(d.fee)} /><label>Active<input type="checkbox" name="active" defaultChecked=${d.active} /></label><//>`)}
+      <${Form} label="Add doctor" onSubmit=${save(v => api('/doctors', {name: v.name || '', speciality: v.speciality || '', fee: Number(v.fee || 0)}))}>
+        <${F} label="New doctor" name="name" maxLength="24" required /><${F} label="Speciality / service" name="speciality" /><${F} label="Fee (Rs)" name="fee" type="number" /><//></div>
+    <div className="card"><h3>Weekly schedule</h3>
+      <${Table} head=${['Doctor', 'Day', 'Hours', 'Slot', 'Patients per slot', '']} empty="No sessions yet, so nothing can be booked"
+        rows=${cfg.schedules.map(x => html`<tr key=${x.id}><td>${cfg.doctors.find(d => d.id === x.doctor_id)?.name}</td><td>${DAYS[x.weekday]}</td>
+          <td>${x.start_time} to ${x.end_time}</td><td>${x.slot_minutes} min</td><td>${x.capacity}</td>
+          <td><button onClick=${async () => { await api('/schedules/' + x.id, null, 'DELETE'); reloadCfg(); }}>Remove</button></td></tr>`)} />
+      <form className="row" onSubmit=${async e => { e.preventDefault(); const f = new FormData(e.target);
+          try { await api('/schedules', {doctor_id: Number(f.get('doctor_id')), weekdays: f.getAll('weekday').map(Number), start_time: f.get('start_time'),
+            end_time: f.get('end_time'), slot_minutes: Number(f.get('slot_minutes')), capacity: Number(f.get('capacity'))}); reloadCfg(); } catch (_) {} }}>
+        <${S} label="Doctor" name="doctor_id" options=${cfg.doctors.map(d => [d.id, d.name])} />
+        ${DAYS.map((d, i) => html`<label key=${d}>${d}<input type="checkbox" name="weekday" value=${i} defaultChecked=${i < 6} /></label>`)}
+        <${F} label="From" name="start_time" type="time" defaultValue="10:00" required /><${F} label="To" name="end_time" type="time" defaultValue="13:00" required />
+        <${F} label="Slot (min)" name="slot_minutes" type="number" defaultValue="30" /><${F} label="Per slot" name="capacity" type="number" defaultValue="1" />
+        <button className="primary">Add session</button></form></div>
+    <div className="card"><h3>Staff logins</h3>
+      <${Table} head=${['User', 'Role', 'State', '']} empty="" rows=${(users || []).map(u => html`<tr key=${u.id}><td>${u.username}</td><td>${u.role}</td>
+        <td>${u.active ? 'active' : 'disabled'}</td><td><button onClick=${async () => { await api('/users/' + u.id, {active: !u.active}, 'PUT'); reloadUsers(); }}>${u.active ? 'Disable' : 'Enable'}</button>
+        <button onClick=${async () => { const password = prompt('New password (10 characters or more)'); if (password) await api('/users/' + u.id, {password}, 'PUT'); }}>Reset password</button></td></tr>`)} />
+      <${Form} label="Add login" onSubmit=${async d => { await api('/users', {...d, username: (d.username || '').toLowerCase(), doctor_id: d.doctor_id ? Number(d.doctor_id) : null}); reloadUsers(); }}>
+        <${F} label="Username" name="username" required /><${F} label="Password (10+)" name="password" type="password" required minLength="10" autoComplete="new-password" />
+        <${S} label="Role" name="role" options=${[['receptionist', 'Receptionist'], ['doctor', 'Doctor'], ['admin', 'Admin']]} />
+        <${S} label="If doctor, which" name="doctor_id" options=${[['', '-'], ...cfg.doctors.map(d => [d.id, d.name])]} /><//></div>`;
+}
+
+const NAMES = {total_appointments: 'Appointments', completed: 'Completed', cancelled: 'Cancelled', no_shows: 'No-shows', new_patients: 'New patients',
+  filled_from_waitlist: 'Filled from waitlist', collections_rs: 'Collections (Rs)', failed_messages: 'Failed messages', booked_tomorrow: 'Booked tomorrow'};
+function Reports({cfg}) {
+  const [first, setFirst] = useState(cfg.today);
+  const [last, setLast] = useState(cfg.today);
+  const [data] = useLoad(`/reports?first=${first}&last=${last}`);
+  const month = () => { const a = cfg.today.slice(0, 8) + '01'; setFirst(a); setLast(cfg.today); };
+  return html`<div className="row">
+      <label>From<input type="date" value=${first} onChange=${e => e.target.value && setFirst(e.target.value)} /></label>
+      <label>To<input type="date" value=${last} onChange=${e => e.target.value && setLast(e.target.value)} /></label>
+      <button onClick=${() => { setFirst(cfg.today); setLast(cfg.today); }}>Today</button><button onClick=${month}>This month</button>
+      <a href=${`/api/reports.csv?first=${first}&last=${last}`}>Download CSV</a></div>
+    <div className="stats">${data && Object.entries(data).map(([k, v]) => html`<div key=${k}>${NAMES[k]}<strong>${v}</strong></div>`)}</div>`;
+}
+
+const TABS = [['Today', Today, 'all'], ['Calendar', Calendar, 'all'], ['Patients', Patients, 'all'], ['Inbox', Inbox, 'desk'],
+  ['Billing', Billing, 'desk'], ['Settings', Settings, 'admin'], ['Reports', Reports, 'admin']];
+
+function Desk({me}) {
+  const [tab, setTab] = useState('Today');
+  const [cfg, reloadCfg] = useLoad('/config');
+  if (!cfg) return html`<main>Loading...</main>`;
+  const tabs = TABS.filter(([, , who]) => who === 'all' || me.role === 'admin' || (who === 'desk' && me.role === 'receptionist'));
+  const View = tabs.find(t => t[0] === tab)[1];
+  return html`<header><b>${cfg.settings.clinic_name}</b>
+      ${tabs.map(([name]) => html`<button key=${name} className=${tab === name ? 'on' : ''} onClick=${() => { setTab(name); reloadCfg(); }}>${name}</button>`)}
+      <span style=${{marginLeft: 'auto'}}>${me.username} (${me.role})</span>
+      <button onClick=${async () => { const old = prompt('Current password'); const next = old && prompt('New password (10 characters or more)');
+        if (next) { await api('/password', {old, new: next}); alert('Password changed. Sign in again.'); location.reload(); } }}>Password</button>
+      <button onClick=${async () => { await api('/logout', {}); location.reload(); }}>Sign out</button></header>
+    <main><${View} cfg=${cfg} me=${me} reloadCfg=${reloadCfg} /></main>`;
+}
+
+function App() {
+  const [me, setMe] = useState(undefined);
+  useEffect(() => { fetch('/api/me').then(r => r.ok ? r.json() : null).then(setMe).catch(() => setMe(null)); }, []);
+  if (me === undefined) return html`<main>Loading...</main>`;
+  if (!me) return html`<main><h1>Clinic desk</h1><${Form} label="Sign in" onSubmit=${async d => setMe(await api('/login', {username: d.username || '', password: d.password || ''}))}>
+    <${F} label="Username" name="username" autoComplete="username" required /><${F} label="Password" name="password" type="password" autoComplete="current-password" required /><//></main>`;
+  return html`<${Desk} me=${me} />`;
+}
+ReactDOM.createRoot(document.getElementById('root')).render(html`<${App} />`);
+</script>
+</html>
