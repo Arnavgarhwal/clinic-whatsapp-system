@@ -4,7 +4,9 @@ from datetime import timedelta
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-os.environ.update(DATABASE_URL=os.environ["TEST_DATABASE_URL"], APP_SECRET="s", VERIFY_TOKEN="v",
+from cryptography.fernet import Fernet
+os.environ.update(DATABASE_URL=os.environ["TEST_DATABASE_URL"], APP_SECRET="s", VERIFY_TOKEN="v", BACKUP_KEY=Fernet.generate_key().decode(),
+                  APP_URL="https://clinic.example",
                   STAFF_PASSWORD="first-admin-pass", CRON_SECRET="c" * 32)
 from fastapi.testclient import TestClient
 import app as application
@@ -80,6 +82,8 @@ check("repeated webhook makes no second reply", len(sent) == k and one("SELECT c
 # ----- last slot race -----
 last_slot = list(bk.availability(doc2, tomorrow, tomorrow))[5]
 ids = [one("INSERT INTO cms.patients(phone,name,created) VALUES(%s,'R',%s) RETURNING id", f"9200000000{i:02}", stamp())["id"] for i in range(5)]
+for i in ids:
+    q("INSERT INTO cms.consents(patient_id,type,status,source,ts) VALUES(%s,'messaging','granted','test',%s)", i, stamp())
 results = []
 def race(p):
     try:
@@ -100,7 +104,7 @@ w = one("SELECT * FROM cms.waitlist")
 offered = one("SELECT * FROM cms.appts WHERE id=%s", w["appt_id"])
 check("cancelling triggers a waitlist offer", w["status"] == "offered" and offered["start"] == slot and offered["status"] == "held")
 k = len(to("911111111111")); jobs.tick()
-check("cancelled appointment gets no reminder", not any("Reminder" in m for m in to("911111111111")[k:]))
+check("cancelled appointment gets no reminder", not any("reminder" in m for m in to("911111111111")[k:]))
 q("UPDATE cms.appts SET hold_until=%s WHERE id=%s", stamp(now() - timedelta(minutes=1)), offered["id"])
 bk.expire_holds()
 check("offer expires and patient returns to the queue", one("SELECT status FROM cms.waitlist")["status"] == "waiting")
@@ -165,6 +169,7 @@ check("note saved", c.put(f"/api/visits/{wid}", json={"notes": "private note", "
 jobs.follow_ups()
 check("no follow-up without opt-in", not any("follow" in m for m in to("977777777777")))
 q("UPDATE cms.contacts SET optout_promo=false WHERE phone='977777777777'")
+q("INSERT INTO cms.consents(patient_id,type,status,source,ts) VALUES(%s,'messaging','granted','test',%s)", pid, stamp())
 jobs.follow_ups()
 check("follow-up reminder", any("follow-up" in m or "follow_up" in m for m in to("977777777777")))
 
@@ -202,3 +207,118 @@ check("dashboard page served", "Clinic desk" in c.get("/staff").text)
 for _ in range(5):
     c.post("/api/login", json={"username": "admin", "password": "nope"})
 check("login is rate limited", c.post("/api/login", json={"username": "admin", "password": "nope"}).status_code == 429)
+
+# ----- languages -----
+from clinic import texts, backup, privacy, meta
+bad = [(k, l, texts.problem(k, v[l])) for k, v in texts.T.items() for l in texts.LANGS if texts.problem(k, v[l])]
+check(f"every built-in message is valid in three languages {bad}", not bad)
+longest = max(len(texts.t(l, "consent", clinic="C" * 60, contact="x" * 100, url="https://clinic-whatsapp-system.vercel.app/privacy")
+                  + "\n\n" + texts.t(l, "consent.child")) for l in texts.LANGS)
+check(f"consent notice fits a WhatsApp message ({longest})", longest <= 1024)
+
+def last(phone):
+    return [p for t, p in sent if t == phone][-1]
+
+def body(phone):
+    p = last(phone)
+    return p["interactive"]["body"]["text"] if p["type"] == "interactive" else p["text"]["body"]
+
+h = "912000000001"
+hook(h, "नमस्ते")
+check("first greeting asks for a language", options(h) == ["lang:en", "lang:hi", "lang:mr"])
+hook(h, pick="lang:hi")
+check("menu in Hindi", "स्वागत" in body(h))
+hook(h, pick="book"); hook(h, "सीता देवी"); hook(h, "१२")
+check("Devanagari age; a child needs a guardian", "अभिभावक" in body(h) and "/privacy" in body(h))
+hook(h, pick="agree")
+check("guardian consent recorded", one("SELECT source FROM cms.consents ORDER BY id DESC LIMIT 1")["source"] == "whatsapp:hi:guardian")
+hook(h, pick=f"doc:{doc}")
+day = now().date() + timedelta(days=2)
+hook(h, pick=f"day:{day}")
+slot = list(bk.availability(doc, day, day))[20]
+hook(h, pick=f"slot:{slot}"); hook(h, pick=[o for o in options(h) if o.startswith("ok:")][0])
+check("booking confirmation in Hindi", "बुक हो गई" in body(h))
+hid = one("SELECT a.id FROM cms.appts a JOIN cms.patients p ON p.id=a.patient_id WHERE p.phone=%s", h)["id"]
+m = "913000000001"
+hook(m, "नमस्कार"); hook(m, pick="lang:mr")
+check("menu in Marathi", "स्वागत आहे" in body(m))
+hook("914000000001", "छातीत खूप दुखत आहे")
+check("emergency understood in Marathi, answered in all three", all(x in body("914000000001") for x in ("call 112", "तुरंत 112", "लगेच 112")))
+
+# outside the 24-hour window: templates in the patient's language, English if not yet approved
+q("UPDATE cms.contacts SET last_inbound=NULL WHERE phone=%s", h)
+bk.tell(hid, "booked")
+tp = last(h)["template"]
+check("Hindi template used", tp["language"]["code"] == "hi" and "बुक" in one("SELECT body FROM cms.messages WHERE phone=%s ORDER BY id DESC", h)["body"])
+fail_next.append("failed"); bk.tell(hid, "booked")
+check("falls back to the English template", last(h)["template"]["language"]["code"] == "en")
+
+# ----- editing wording -----
+save = lambda key, text, lang="hi": c.put("/api/texts", json={"key": key, "lang": lang, "text": text}).status_code
+check("placeholders are protected", save("ask.age", "no placeholder") == 422 and save("m.book", "x" * 21) == 422)
+check("template cannot end with a placeholder", save("tpl.follow_up", "नमस्ते {{1}} {{2}}") == 422)
+check("admin edits wording", save("welcome", "{clinic} - नया संदेश") == 200)
+q("UPDATE cms.contacts SET last_inbound=%s WHERE phone=%s", stamp(), h)
+hook(h, pick="menu")
+check("new wording is used", "नया संदेश" in body(h))
+check("original can be restored", save("welcome", None) == 200 and not q("SELECT 1 FROM cms.texts"))
+check("only admin edits messages", desk.get("/api/texts").status_code in (401, 403))
+calls = []
+def fake_meta(method, path, **kw):
+    calls.append((method, path, kw))
+    return {"data": [{"name": "follow_up", "language": "hi", "status": "APPROVED", "id": "555"}]}
+meta._call = fake_meta
+c.post("/api/templates/submit", json={"name": "follow_up", "lang": "hi"})
+check("existing template is edited", calls[-1][:2] == ("POST", "555") and calls[-1][2]["json"]["components"][0]["example"])
+r = c.post("/api/templates/submit", json={"name": "waitlist_offer", "lang": "mr"})
+check("new template is created", r.json()["result"] == "created" and calls[-1][2]["json"]["language"] == "mr")
+
+# ----- privacy -----
+page = c.get("/privacy").text
+check("public notice in three languages", all(x in page for x in ("Privacy notice", "निजता सूचना", "गोपनीयता सूचना")))
+hook(h, pick="privacy")
+check("privacy menu offers five requests", len(options(h)) == 5)
+hook(h, pick="privacy:access"); hook(h, pick="privacy:access")
+check("request logged once with a due date", one("SELECT count(*) AS n FROM cms.requests WHERE phone=%s", h)["n"] == 1 and "P000" in body(h))
+hook(h, pick="privacy:withdraw")
+k = len(sent); bk.tell(hid, "booked"); jobs.tick()
+check("after withdrawal the clinic sends nothing", not any(t == h for t, p in sent[k:]))
+pat = one("SELECT id FROM cms.patients WHERE phone=%s", h)["id"]
+hook(h, pick="book"); hook(h, pick=f"pat:{pat}")
+check("booking again asks for consent again", "अभिभावक" in body(h))
+hook(h, pick="agree")
+check("consent restored", privacy.consented(h))
+rid = c.get("/api/requests").json()[0]["id"]
+check("admin closes a request", c.post(f"/api/requests/{rid}/close", json={"note": "sent copy"}).status_code == 200)
+copy = c.get(f"/api/patients/{pat}/export").json()
+check("data copy is complete", copy["patient"]["name"] == "सीता देवी" and copy["messages"] and copy["appointments"])
+check("erase", c.delete(f"/api/patients/{pat}").status_code == 200)
+check("gone from working records", not q("SELECT 1 FROM cms.messages WHERE phone=%s", h) and not q("SELECT 1 FROM cms.patients WHERE name=%s", "सीता देवी"))
+check("sealed copy kept for a year", "सीता" in json.dumps(json.loads(one("SELECT data FROM cms.retained WHERE patient_id=%s", pat)["data"]), ensure_ascii=False))
+q("UPDATE cms.retained SET purge_after=%s", stamp(now() - timedelta(days=1)))
+privacy.purge()
+check("sealed copy destroyed after its period", not q("SELECT 1 FROM cms.retained"))
+
+# ----- backups -----
+check("backup job needs secret", c.post("/jobs/backup").status_code == 401)
+check("backup job", c.post("/jobs/backup", headers={"Authorization": "Bearer " + "c" * 32}).status_code == 200)
+made = c.post("/api/backups").json()
+blob = c.get(f"/api/backups/{made['id']}").content
+check("download is encrypted", b"Asha" not in blob and any(r["name"] == "Asha Rao" for r in backup.read(blob)["tables"]["patients"]))
+check("only admin can download", desk.get(f"/api/backups/{made['id']}").status_code in (401, 403))
+for _ in range(15):
+    backup.make()
+check("keeps the last 14", one("SELECT count(*) AS n FROM cms.backups")["n"] == 14)
+Path(os.environ.get("BACKUP_OUT", "/dev/null")).write_bytes(blob)
+
+# restore into a second, empty database
+if os.environ.get("RESTORE_DATABASE_URL"):
+    sys.path.insert(0, str(ROOT / "tools"))
+    import restore
+    main = os.environ["DATABASE_URL"]
+    want = {n: len(v) for n, v in backup.read(blob)["tables"].items()}
+    os.environ["DATABASE_URL"] = os.environ["RESTORE_DATABASE_URL"]
+    got = restore.restore(blob)
+    new = one("INSERT INTO cms.patients(phone,name,created) VALUES('1','after restore',%s) RETURNING id", stamp())["id"]
+    check("restore brings back every row and ids continue", got == want and new > max(r["id"] for r in backup.read(blob)["tables"]["patients"]))
+    os.environ["DATABASE_URL"] = main

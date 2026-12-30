@@ -4,7 +4,7 @@ Patients book, reschedule, cancel and join a waitlist on WhatsApp. Staff use a w
 FastAPI on Vercel, Postgres and scheduled jobs on Supabase, React dashboard with no build step.
 
 ## First-time setup
-1. Run `supabase/migrations/002_full_system.sql` on your Supabase project.
+1. Run the files in `supabase/migrations/` in order on your Supabase project.
 2. Import the repository into Vercel and add the variables from `.env.example`.
 3. Run `supabase/schedule.sql` with your app URL and CRON_SECRET filled in.
 4. Open `/staff`, sign in as `admin` with STAFF_PASSWORD, then change the password.
@@ -14,7 +14,8 @@ FastAPI on Vercel, Postgres and scheduled jobs on Supabase, React dashboard with
 1. At developers.facebook.com create a Business app and add WhatsApp.
 2. Put the permanent system-user token, phone number ID, app secret and API version (vNN.0) in Vercel.
 3. Set the webhook to `https://YOUR-DOMAIN/webhook` with your VERIFY_TOKEN and subscribe to "messages".
-4. Create these Utility templates, language English (en). Buttons are quick replies, in the order shown.
+4. Templates: add `WABA_ID`, then use **Messages > Send to Meta** in the dashboard for each language.
+   Or create them by hand as Utility templates (buttons are quick replies, in the order shown). English wording:
 
 | Name | Body | Buttons |
 |---|---|---|
@@ -33,9 +34,21 @@ Meta may classify follow_up, missed_appointment or waitlist_offer as Marketing, 
 - **Doctor:** own schedule and patients, visit notes, block own time.
 - **Admin:** everything, plus settings, logins and reports.
 
-## Tests
-    TEST_DATABASE_URL=postgresql://... python tests/test_system.py
-Use an empty database with `002_full_system.sql` applied. Never point this at real data.
+## Languages
+Patients choose English, Hindi or Marathi on their first greeting, and can change it from the menu.
+Admins edit any message under **Messages**. Doctor names, address, timings and services are shown as typed in Settings.
+The dashboard and receipts are English.
 
-## Not covered yet
-Hindi and Marathi, editing templates from the dashboard, automatic backups, and a legal review against the DPDP Act.
+## Backups
+`/jobs/backup` runs daily, keeps 14 encrypted copies in the database and emails one if SMTP is set up.
+**Keep BACKUP_KEY somewhere safe outside Vercel: without it a backup cannot be opened.**
+To restore into an empty database with the migrations applied, connect as the owner and run:
+
+    BACKUP_KEY=... DATABASE_URL=postgresql://... python tools/restore.py clinic-backup-....bin
+
+## Privacy
+See [docs/DPDP.md](docs/DPDP.md) and [docs/BREACH.md](docs/BREACH.md).
+
+## Tests
+    TEST_DATABASE_URL=postgresql://... RESTORE_DATABASE_URL=postgresql://... python tests/test_system.py
+Use empty databases with the migrations applied. Never point this at real data.

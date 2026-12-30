@@ -4,7 +4,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, Depends, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-from clinic import api, jobs, webhook
+from clinic import api, backup, jobs, notice, privacy, webhook
 from clinic.booking import BookingError
 from clinic.db import session
 
@@ -49,6 +49,23 @@ def run_report():
     with session():
         jobs.daily_report()
     return {"ok": True}
+
+
+@app.post("/jobs/backup", dependencies=[Depends(job_auth)])
+def run_backup():
+    with session():
+        privacy.purge()
+        try:
+            made = backup.make()
+        except backup.NoKey as ex:
+            raise HTTPException(503, str(ex))
+    return {"ok": True, "bytes": made["bytes"], "emailed": made["emailed"]}
+
+
+@app.get("/privacy", response_class=HTMLResponse)
+def privacy_notice():
+    with session():
+        return notice.page()
 
 
 @app.get("/")

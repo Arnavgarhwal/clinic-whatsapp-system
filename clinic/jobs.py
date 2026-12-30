@@ -18,13 +18,11 @@ def reminders():
                  "RETURNING a.id, a.start, p.phone, p.name, d.name AS doctor",
                  stamp()[:16], stamp(now() + timedelta(hours=hours))[:16])
         for r in rows:
-            when = bk.nice(r["start"])
-            text = f"Reminder: {r['name']}, {when} with {r['doctor']}."
+            params = lambda lang: [r["name"], bk.nice(r["start"], lang), r["doctor"]]
             if flag == "r24":
-                wa.notify(r["phone"], text, "appointment_reminder", [r["name"], when, r["doctor"]],
-                          [(f"confirm:{r['id']}", "Confirm"), (f"resch:{r['id']}", "Reschedule"), (f"cancel:{r['id']}", "Cancel")])
+                wa.notify(r["phone"], "appointment_reminder", params, [f"confirm:{r['id']}", f"resch:{r['id']}", f"cancel:{r['id']}"])
             else:
-                wa.notify(r["phone"], text, "appointment_soon", [r["name"], when, r["doctor"]])
+                wa.notify(r["phone"], "appointment_soon", params)
                 q("UPDATE cms.appts SET r24=1 WHERE id=%s", r["id"])
 
 
@@ -36,8 +34,7 @@ def follow_ups():
              "AND v.follow_up_date IS NOT NULL AND v.follow_up_date<=%s AND NOT c.optout_promo "
              "RETURNING p.phone, p.name, d.name AS doctor", (now().date() + timedelta(days=1)).isoformat())
     for r in rows:
-        wa.notify(r["phone"], f"{r['name']}, your follow-up with {r['doctor']} is due.", "follow_up",
-                  [r["name"], r["doctor"]], [("book", "Book")])
+        wa.notify(r["phone"], "follow_up", lambda lang: [r["name"], r["doctor"]], ["book"])
 
 
 def tick():

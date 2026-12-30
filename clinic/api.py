@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from .db import q, one, tx, now, stamp, settings, audit, DEFAULTS
-from . import auth, booking as bk, jobs, wa
+from . import auth, backup, booking as bk, jobs, meta, privacy, texts, wa
 
 
 def same_origin(request: Request):
@@ -111,11 +111,14 @@ class NewPatient(BaseModel):
     phone: str = Field(pattern=r"^\d{10,15}$")
     age: int | None = Field(default=None, ge=0, le=120)
     consent: bool = False
+    language: Literal["en", "hi", "mr"] | None = None
 
 
 def create_patient(p, user):
     row = one("INSERT INTO cms.patients(phone,name,age,created) VALUES(%s,%s,%s,%s) RETURNING id", p.phone, p.name.strip(), p.age, stamp())
     q("INSERT INTO cms.contacts(phone) VALUES(%s) ON CONFLICT DO NOTHING", p.phone)
+    if p.language:
+        q("UPDATE cms.contacts SET language=%s WHERE phone=%s", p.language, p.phone)
     q("INSERT INTO cms.consents(patient_id,type,status,source,ts) VALUES(%s,'messaging',%s,%s,%s)",
       row["id"], "granted" if p.consent else "not given", "staff:" + user, stamp())
     if not p.consent:
@@ -325,14 +328,22 @@ def erase_patient(patient_id: int, u=Depends(admin)):
         raise HTTPException(404)
     for a in q("SELECT id FROM cms.appts WHERE patient_id=%s AND status IN ('booked','confirmed','held') AND start>%s", patient_id, stamp()[:16]):
         bk.cancel(a["id"])
+    if p["phone"].startswith("erased-"):
+        raise HTTPException(409, "Already erased")
     with tx():
-        q("DELETE FROM cms.waitlist WHERE patient_id=%s AND status<>'filled'", patient_id)
-        q("UPDATE cms.patients SET name='Erased patient', age=NULL, phone=%s WHERE id=%s", f"erased-{patient_id}", patient_id)
-        if not one("SELECT 1 FROM cms.patients WHERE phone=%s", p["phone"]):
-            q("DELETE FROM cms.messages WHERE phone=%s", p["phone"])
-            q("DELETE FROM cms.contacts WHERE phone=%s", p["phone"])
+        privacy.erase(patient_id, p["phone"])
         audit(u["username"], "erase patient", patient_id)
     return {"ok": True}
+
+
+@router.get("/patients/{patient_id}/export")
+def export_patient(patient_id: int, u=Depends(admin)):
+    """The copy a patient is entitled to ask for."""
+    if not one("SELECT 1 FROM cms.patients WHERE id=%s", patient_id):
+        raise HTTPException(404)
+    audit(u["username"], "export patient", patient_id)
+    return Response(json.dumps(privacy.export(patient_id), default=str, ensure_ascii=False, indent=2), media_type="application/json",
+                    headers={"Content-Disposition": f'attachment; filename="patient-{patient_id}.json"'})
 
 
 class Visit(BaseModel):
@@ -459,6 +470,8 @@ class Settings(BaseModel):
     services: str = Field(max_length=300)
     booking_days: int = Field(ge=1, le=90)
     cutoff_hours: float = Field(ge=0, le=72)
+    privacy_contact: str = Field(default=DEFAULTS["privacy_contact"], min_length=3, max_length=200)
+    message_months: int = Field(default=36, ge=12, le=120)
 
 
 @router.put("/settings")
@@ -610,3 +623,106 @@ def report_csv(first: str, last: str, u=Depends(admin)):
         day += timedelta(days=1)
     return Response(out.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition": f'attachment; filename="report-{a}-{b}.csv"'})
+
+
+# ---------- message wording and WhatsApp templates ----------
+@router.get("/texts")
+def list_texts(u=Depends(admin)):
+    mine = texts.overrides()
+    return [{"key": k, "lang": lang, "text": mine.get((k, lang), spec[lang]), "default": spec[lang], "edited": (k, lang) in mine,
+             "max": spec["max"]} for k, spec in texts.T.items() for lang in texts.LANGS]
+
+
+class Wording(BaseModel):
+    key: str = Field(max_length=60)
+    lang: Literal["en", "hi", "mr"]
+    text: str | None = Field(default=None, max_length=1000)  # None restores the built-in text
+
+
+@router.put("/texts")
+def save_text(body: Wording, u=Depends(admin)):
+    if body.key not in texts.T:
+        raise HTTPException(404, "No such message")
+    if body.text is None or body.text == texts.T[body.key][body.lang]:
+        q("DELETE FROM cms.texts WHERE key=%s AND lang=%s", body.key, body.lang)
+    else:
+        why = texts.problem(body.key, body.text)
+        if why:
+            raise HTTPException(422, why)
+        q("INSERT INTO cms.texts VALUES(%s,%s,%s) ON CONFLICT(key,lang) DO UPDATE SET body=excluded.body", body.key, body.lang, body.text)
+    audit(u["username"], "edit message", f"{body.key}/{body.lang}")
+    return {"ok": True}
+
+
+@router.get("/templates")
+def templates(u=Depends(admin)):
+    try:
+        have, note = meta.listing(), ""
+    except meta.MetaError as ex:
+        have, note = None, str(ex)
+    return {"note": note, "rows": [{"name": n, "lang": lang,
+                                    "status": "unknown" if have is None else have.get((n, lang), {}).get("status", "not created"),
+                                    "body": texts.t(lang, "tpl." + n), "buttons": [texts.t(lang, k) for k in keys]}
+                                   for n, keys in texts.TEMPLATES.items() for lang in texts.LANGS]}
+
+
+class Submit(BaseModel):
+    name: str = Field(max_length=60)
+    lang: Literal["en", "hi", "mr"]
+
+
+@router.post("/templates/submit")
+def submit_template(body: Submit, u=Depends(admin)):
+    if body.name not in texts.TEMPLATES:
+        raise HTTPException(404, "No such template")
+    try:
+        result = meta.submit(body.name, body.lang)
+    except meta.MetaError as ex:
+        raise HTTPException(502, str(ex))
+    audit(u["username"], f"template {result}", f"{body.name}/{body.lang}")
+    return {"result": result}
+
+
+# ---------- privacy requests and backups ----------
+@router.get("/requests")
+def requests(u=Depends(admin)):
+    return q("SELECT r.*, (SELECT string_agg(name, ', ') FROM cms.patients p WHERE p.phone=r.phone) AS names "
+             "FROM cms.requests r ORDER BY r.status DESC, r.due, r.id LIMIT 200")
+
+
+class Close(BaseModel):
+    note: str = Field(min_length=3, max_length=500)
+
+
+@router.post("/requests/{request_id}/close")
+def close_request(request_id: int, body: Close, u=Depends(admin)):
+    if not one("UPDATE cms.requests SET status='done', closed=%s, note=%s WHERE id=%s AND status='open' RETURNING id",
+               stamp(), body.note, request_id):
+        raise HTTPException(409, "Already closed or not found")
+    audit(u["username"], "close privacy request", request_id)
+    return {"ok": True}
+
+
+@router.get("/backups")
+def backups(u=Depends(admin)):
+    return q("SELECT id, ts, length(data) AS bytes FROM cms.backups ORDER BY id DESC")
+
+
+@router.post("/backups")
+def back_up_now(u=Depends(admin)):
+    try:
+        made = backup.make()
+    except backup.NoKey as ex:
+        raise HTTPException(503, str(ex))
+    audit(u["username"], "backup", made["id"])
+    return made
+
+
+@router.get("/backups/{backup_id}")
+def download_backup(backup_id: int, u=Depends(admin)):
+    row = one("SELECT ts, data FROM cms.backups WHERE id=%s", backup_id)
+    if not row:
+        raise HTTPException(404)
+    audit(u["username"], "download backup", backup_id)
+    return Response(bytes(row["data"]), media_type="application/octet-stream",
+                    headers={"Content-Disposition": f'attachment; filename="{backup.filename(row["ts"])}"'})

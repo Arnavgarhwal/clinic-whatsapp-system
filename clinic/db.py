@@ -58,6 +58,8 @@ DEFAULTS = {
     "services": "General consultation",
     "booking_days": "30",
     "cutoff_hours": "2",
+    "privacy_contact": "Ask at the clinic front desk",
+    "message_months": "36",
 }
 
 

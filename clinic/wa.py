@@ -5,6 +5,7 @@ import os
 from datetime import datetime, timedelta
 import httpx
 from .db import q, one, now, stamp
+from . import privacy, texts
 
 log = logging.getLogger("clinic")
 
@@ -53,7 +54,7 @@ def choose(to, text, options):
         action = {"buttons": [{"type": "reply", "reply": {"id": i, "title": t}} for i, t in options]}
         kind = "button"
     else:
-        action = {"button": "Choose", "sections": [{"rows": [{"id": i, "title": t[:24]} for i, t in options[:10]]}]}
+        action = {"button": texts.t(texts.lang_of(to), "choose"), "sections": [{"rows": [{"id": i, "title": t[:24]} for i, t in options[:10]]}]}
         kind = "list"
     return send(to, {"type": "interactive", "interactive": {"type": kind, "body": {"text": text}, "action": action}},
                 text + " [" + " | ".join(t for _, t in options[:10]) + "]")
@@ -65,13 +66,31 @@ def window_open(phone):
     return bool(c and c["last_inbound"] and datetime.fromisoformat(c["last_inbound"]) > now() - timedelta(hours=23, minutes=55))
 
 
-def notify(phone, text, template, params, buttons=()):
-    """A business-initiated message: free-form inside the 24-hour window, else an approved template."""
+def notify(phone, name, params, payloads=()):
+    """A business-initiated message in the patient's language: free-form inside the 24-hour window,
+    else the approved template. params is a function of the language, so dates come out right."""
+    if not privacy.consented(phone):
+        return False  # no messages of our own without consent
+    lang = texts.lang_of(phone)
+    labels = [texts.t(lang, k) for k in texts.TEMPLATES[name]]
+    buttons = list(zip(payloads, labels))
+    values = [str(p) for p in params(lang)]
+    body = texts.filled(lang, name, values)
     if window_open(phone):
-        return choose(phone, text, list(buttons)) if buttons else say(phone, text)
-    components = [{"type": "body", "parameters": [{"type": "text", "text": str(p)} for p in params]}]
-    for n, (payload, _) in enumerate(buttons):
+        return choose(phone, body, buttons) if buttons else say(phone, body)
+    if _template(phone, lang, name, values, payloads, body):
+        return True
+    if lang == "en":
+        return False
+    # The translated template may not be approved yet: better English than silence.
+    values = [str(p) for p in params("en")]
+    return _template(phone, "en", name, values, payloads, texts.filled("en", name, values))
+
+
+def _template(phone, lang, name, values, payloads, body):
+    components = [{"type": "body", "parameters": [{"type": "text", "text": v} for v in values]}]
+    for n, payload in enumerate(payloads):
         components.append({"type": "button", "sub_type": "quick_reply", "index": str(n),
                            "parameters": [{"type": "payload", "payload": payload}]})
-    return send(phone, {"type": "template", "template": {"name": template, "language": {"code": "en"},
-                                                         "components": components}}, text, template)
+    return send(phone, {"type": "template", "template": {"name": name, "language": {"code": lang},
+                                                         "components": components}}, body, name)

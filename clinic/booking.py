@@ -2,17 +2,17 @@
 from datetime import date, datetime, timedelta
 import psycopg
 from .db import q, one, tx, now, stamp, settings
-from . import wa
+from . import wa, texts
+from .texts import nice
 
 ACTIVE = ("booked", "confirmed", "checked_in")
 
 
 class BookingError(Exception):
-    pass
-
-
-def nice(s):
-    return datetime.fromisoformat(s).strftime("%a %d %b, %I:%M %p")
+    """Carries a message key, so patients see it in their language and staff in English."""
+    def __init__(self, key, text=None):
+        super().__init__(text or texts.T[key]["en"])
+        self.key = key
 
 
 def ref(appt_id):
@@ -83,8 +83,8 @@ def _insert(patient_id, doctor_id, start, status, source, seats, hold_until=None
                            int(left <= timedelta(hours=24)), int(left <= timedelta(hours=2)), stamp())
         except psycopg.errors.UniqueViolation as ex:
             if ex.diag.constraint_name == "appts_patient_day":
-                raise BookingError("There is already an appointment with this doctor that day.")
-    raise BookingError("That time was just taken. Please choose another.")
+                raise BookingError("e.day")
+    raise BookingError("e.taken")
 
 
 def _has_day(patient_id, doctor_id, day, ignore=None):
@@ -97,9 +97,9 @@ def hold(patient_id, doctor_id, start, replacing=None, minutes=5, source="whatsa
     day = date.fromisoformat(start[:10])
     first, last = window()
     if not first <= day <= last or start not in availability(doctor_id, day, day):
-        raise BookingError("That time is no longer available. Please choose another.")
+        raise BookingError("e.gone")
     if _has_day(patient_id, doctor_id, start[:10], replacing):
-        raise BookingError("There is already an appointment with this doctor that day.")
+        raise BookingError("e.day")
     return _insert(patient_id, doctor_id, start, "held", source, range(1, capacity(doctor_id, start) + 1),
                    stamp(now() + timedelta(minutes=minutes)))
 
@@ -111,13 +111,13 @@ def confirm_hold(appt_id, replacing=None):
         with tx():
             a = one("SELECT * FROM cms.appts WHERE id=%s AND status='held' AND hold_until>=%s FOR UPDATE", appt_id, stamp())
             if not a:
-                raise BookingError("That hold has expired. Please choose the time again.")
+                raise BookingError("e.expired")
             if replacing:
                 old = one("UPDATE cms.appts SET status='cancelled' WHERE id=%s AND patient_id=%s AND status = ANY(%s) RETURNING *",
                           replacing, a["patient_id"], list(ACTIVE))
             a = one("UPDATE cms.appts SET status='booked', hold_until=NULL WHERE id=%s RETURNING *", appt_id)
     except psycopg.errors.UniqueViolation:
-        raise BookingError("There is already an appointment with this doctor that day.")
+        raise BookingError("e.day")
     if old:
         offer_slot(old["doctor_id"], old["start"])
     return a
@@ -131,9 +131,9 @@ def staff_book(patient_id, doctor_id, start, source="staff", override=False):
         return _insert(patient_id, doctor_id, start, "booked", source, range(1, cap + 100), override=True)
     day = date.fromisoformat(start[:10])
     if start not in availability(doctor_id, day, day, lead_minutes=-15):
-        raise BookingError("Not a free slot. Use override to book anyway.")
+        raise BookingError("e.gone", "Not a free slot. Use override to book anyway.")
     if _has_day(patient_id, doctor_id, start[:10]):
-        raise BookingError("This patient already has an appointment with this doctor that day.")
+        raise BookingError("e.gone", "This patient already has an appointment with this doctor that day.")
     return _insert(patient_id, doctor_id, start, "booked", source, range(1, cap + 1))
 
 
@@ -190,9 +190,7 @@ def offer_slot(doctor_id, start):
             q("UPDATE cms.appts SET status='expired' WHERE id=%s", a["id"])
             continue
         q("INSERT INTO cms.offers VALUES(%s,%s)", w["id"], start)
-        wa.notify(w["phone"], f"A slot is free: {w['doctor']}, {nice(start)}. It is yours for 15 minutes.",
-                  "waitlist_offer", [w["doctor"], nice(start)],
-                  [(f"wlyes:{a['id']}", "Book it"), (f"wlno:{a['id']}", "No thanks")])
+        wa.notify(w["phone"], "waitlist_offer", lambda lang: [w["doctor"], nice(start, lang)], [f"wlyes:{a['id']}", f"wlno:{a['id']}"])
         return a
     return None
 
@@ -211,7 +209,7 @@ def fill_waitlist():
 def accept_offer(appt_id, phone):
     a = one("SELECT a.* FROM cms.appts a JOIN cms.patients p ON p.id=a.patient_id WHERE a.id=%s AND p.phone=%s AND a.source='waitlist'", appt_id, phone)
     if not a:
-        raise BookingError("That offer was not found.")
+        raise BookingError("e.offer")
     a = confirm_hold(a["id"])
     q("UPDATE cms.waitlist SET status='filled' WHERE appt_id=%s", a["id"])
     return a
@@ -222,7 +220,7 @@ def move(appt_id, start, override=False):
     with tx():
         old = one("UPDATE cms.appts SET status='cancelled' WHERE id=%s AND status = ANY(%s) RETURNING *", appt_id, list(ACTIVE))
         if not old:
-            raise BookingError("Only an upcoming appointment can be moved.")
+            raise BookingError("e.gone", "Only an upcoming appointment can be moved.")
         new = staff_book(old["patient_id"], old["doctor_id"], start, old["source"], override)
         if old["status"] == "checked_in":
             new = one("UPDATE cms.appts SET status='checked_in' WHERE id=%s RETURNING *", new["id"])
@@ -237,14 +235,11 @@ def tell(appt_id, what):
             "LEFT JOIN cms.contacts c ON c.phone=p.phone WHERE a.id=%s", appt_id)
     if not a or not a["phone"].isdigit():
         return
-    when = nice(a["start"])
-    params = [a["name"], when, a["doctor"]]
+    def params(lang):
+        return [a["name"], nice(a["start"], lang), a["doctor"]]
     if what == "booked":
-        wa.notify(a["phone"], f"Booked: {a['name']}, {when} with {a['doctor']}. Ref {ref(a['id'])}.", "appointment_confirmed", params,
-                  [(f"resch:{a['id']}", "Reschedule"), (f"cancel:{a['id']}", "Cancel")])
+        wa.notify(a["phone"], "appointment_confirmed", params, [f"resch:{a['id']}", f"cancel:{a['id']}"])
     elif what == "cancelled":
-        wa.notify(a["phone"], f"Sorry {a['name']}, your appointment on {when} with {a['doctor']} was cancelled by the clinic.",
-                  "appointment_cancelled", params, [(f"again:{a['id']}", "Pick a new slot")])
+        wa.notify(a["phone"], "appointment_cancelled", params, [f"again:{a['id']}"])
     elif what == "missed" and not a["optout_promo"]:
-        wa.notify(a["phone"], f"{a['name']}, you missed your appointment on {when} with {a['doctor']}.",
-                  "missed_appointment", params, [(f"again:{a['id']}", "Book again")])
+        wa.notify(a["phone"], "missed_appointment", params, [f"again:{a['id']}"])

@@ -9,3 +9,7 @@ select cron.schedule('clinic-tick', '* * * * *', $$
 select cron.schedule('clinic-daily-report', '30 15 * * *', $$
   select net.http_post(url := 'APP_URL/jobs/report',
     headers := '{"Authorization": "Bearer CRON_SECRET"}'::jsonb, timeout_milliseconds := 30000) $$);
+-- 20:30 UTC = 2:00 am IST: retention clean-up and encrypted backup
+select cron.schedule('clinic-daily-backup', '30 20 * * *', $$
+  select net.http_post(url := 'APP_URL/jobs/backup',
+    headers := '{"Authorization": "Bearer CRON_SECRET"}'::jsonb, timeout_milliseconds := 60000) $$);

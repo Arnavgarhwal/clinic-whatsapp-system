@@ -17,6 +17,7 @@ button.danger{color:#c0392b}
 table{width:100%;border-collapse:collapse}
 th,td{text-align:left;padding:.45rem .5rem;border-bottom:1px solid var(--line);vertical-align:top}
 .row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:end;margin:.5rem 0}
+.row label,.row input,.row select{max-width:100%;min-width:0}
 .row label{display:flex;flex-direction:column;font-size:.8rem;gap:.15rem}
 .card{border:1px solid var(--line);border-radius:10px;padding:.8rem 1rem;margin:.8rem 0}
 .tag{font-size:.75rem;border:1px solid var(--line);border-radius:99px;padding:0 .5rem;white-space:nowrap}
@@ -114,7 +115,7 @@ function BookingForm({cfg, onDone}) {
       if (!start) { fail('Choose a slot'); throw new Error(); }
       const body = {doctor_id: Number(doctor), start, walk_in: d.walk_in, override};
       if (patient) body.patient_id = Number(patient);
-      else body.patient = {name: d.name || '', phone: (d.phone || '').replace(/\D/g, ''), age: d.age, consent: d.consent};
+      else body.patient = {name: d.name || '', phone: (d.phone || '').replace(/\D/g, ''), age: d.age, consent: d.consent, language: d.language};
       await api('/appts', body); setSlot(''); setPatient(''); setSearch(''); onDone();
     }}>
     <label>Doctor<select value=${doctor} onChange=${e => { setDoctor(e.target.value); setSlot(''); }}>
@@ -129,6 +130,7 @@ function BookingForm({cfg, onDone}) {
       ${(found || []).map(p => html`<option key=${p.id} value=${p.id}>${p.name} (${p.phone})</option>`)}</select></label>
     ${!patient && html`<${F} label="Name" name="name" /><${F} label="Phone with country code" name="phone" placeholder="91XXXXXXXXXX" />
       <${F} label="Age" name="age" type="number" min="0" max="120" />
+      <${S} label="Language" name="language" options=${LANGS} />
       <label>Agreed to messages<input type="checkbox" name="consent" /></label>`}
     <label>Walk-in<input type="checkbox" name="walk_in" /></label>
   <//>`;
@@ -239,7 +241,7 @@ function Patients({me}) {
       ${me.role !== 'doctor' && html`<${Form} label="Add patient" onSubmit=${async d => {
           await api('/patients', {...d, name: d.name || '', phone: (d.phone || '').replace(/\D/g, '')}); reloadList(); }}>
         <${F} label="Name" name="name" required /><${F} label="Phone with country code" name="phone" required />
-        <${F} label="Age" name="age" type="number" /><label>Agreed to messages<input type="checkbox" name="consent" /></label><//>`}
+        <${F} label="Age" name="age" type="number" /><${S} label="Language" name="language" options=${LANGS} /><label>Agreed to messages<input type="checkbox" name="consent" /></label><//>`}
     </div><div>${p && html`
       <h2>${p.name}</h2><p>${tel(p.phone)}${p.age != null ? `, age ${p.age}` : ''}. Registered ${p.created.slice(0, 10)}.</p>
       <p>Consent: ${p.consents[0] ? `${p.consents[0].status} (${p.consents[0].source}, ${p.consents[0].ts.slice(0, 10)})` : 'none recorded'}.
@@ -250,7 +252,7 @@ function Patients({me}) {
       ${p.visits.map(v => html`<div className="card" key=${v.id}><b>${when(v.start)}</b> with ${v.doctor} <span className="tag">${v.status.replace('_', ' ')}</span>
         ${(me.role === 'admin' || (me.role === 'doctor' && v.doctor_id === me.doctor_id)) ? html`<${VisitForm} v=${v} onDone=${reload} />`
           : html`<div>${v.notes || ''}${v.follow_up_date ? ` Follow-up: ${v.follow_up_date}` : ''}</div>`}</div>`)}
-      ${me.role === 'admin' && html`<button className="danger" onClick=${async () => {
+      ${me.role === 'admin' && html`<a href=${`/api/patients/${p.id}/export`}>Download copy of data</a> <button className="danger" onClick=${async () => {
         if (confirm('Erase this patient\'s name, phone and chats? This cannot be undone.')) { await api('/patients/' + p.id, null, 'DELETE'); setId(null); reloadList(); } }}>Erase patient data</button>`}`}
     </div></div>`;
 }
@@ -305,7 +307,9 @@ function Settings({cfg, reloadCfg}) {
       <${F} label="Name" name="clinic_name" defaultValue=${s.clinic_name} /><${F} label="Address" name="address" defaultValue=${s.address} size="40" />
       <${F} label="Timings shown to patients" name="timings" defaultValue=${s.timings} size="30" /><${F} label="Services" name="services" defaultValue=${s.services} size="30" />
       <${F} label="Book up to (days ahead)" name="booking_days" type="number" defaultValue=${s.booking_days} />
-      <${F} label="Patient changes allowed until (hours before)" name="cutoff_hours" type="number" step="0.5" defaultValue=${s.cutoff_hours} /><//></div>
+      <${F} label="Patient changes allowed until (hours before)" name="cutoff_hours" type="number" step="0.5" defaultValue=${s.cutoff_hours} />
+      <${F} label="Privacy and complaints contact (shown to patients)" name="privacy_contact" defaultValue=${s.privacy_contact} size="40" />
+      <${F} label="Keep chat messages (months, 12 or more)" name="message_months" type="number" min="12" defaultValue=${s.message_months} /><//></div>
     <div className="card"><h3>Doctors and fees</h3>
       ${cfg.doctors.map(d => html`<${Form} key=${JSON.stringify(d)} label="Save" onSubmit=${save(v => api('/doctors/' + d.id, {...v, speciality: v.speciality || '', fee: Number(v.fee || 0)}, 'PUT'))}>
         <${F} label="Name" name="name" defaultValue=${d.name} maxLength="24" /><${F} label="Speciality / service" name="speciality" defaultValue=${d.speciality} />
@@ -350,8 +354,52 @@ function Reports({cfg}) {
     <div className="stats">${data && Object.entries(data).map(([k, v]) => html`<div key=${k}>${NAMES[k]}<strong>${v}</strong></div>`)}</div>`;
 }
 
+const LANGS = [['en', 'English'], ['hi', 'हिंदी'], ['mr', 'मराठी']];
+
+function Messages() {
+  const [lang, setLang] = useState('en');
+  const [rows, reload] = useLoad('/texts');
+  const [tpl, reloadTpl] = useLoad('/templates');
+  const card = r => html`<form className="card" key=${r.key + r.lang + r.text} onSubmit=${async e => {
+      e.preventDefault(); const text = new FormData(e.target).get('text').replace(/\r/g, '');
+      try { await api('/texts', {key: r.key, lang: r.lang, text}, 'PUT'); reload(); reloadTpl(); } catch (_) {} }}>
+    <b>${r.key}</b> ${r.edited && html`<span className="tag">edited</span>`} <small>up to ${r.max} characters</small>
+    <textarea name="text" rows=${r.max === 20 ? 1 : 3} maxLength=${r.max} defaultValue=${r.text} style=${{width: '100%'}}></textarea>
+    <div className="row"><button className="primary">Save</button>
+      ${r.edited && html`<button type="button" onClick=${async () => { await api('/texts', {key: r.key, lang: r.lang, text: null}, 'PUT'); reload(); reloadTpl(); }}>Restore original</button>`}</div></form>`;
+  return html`<div className="row">${LANGS.map(([k, v]) => html`<button key=${k} className=${lang === k ? 'on' : ''} onClick=${() => setLang(k)}>${v}</button>`)}</div>
+    <div className="card"><h3>WhatsApp templates</h3>
+      <p>Used when the patient has not written in the last 24 hours. Edit the wording below, then send it to Meta for approval. Until Meta approves it, the earlier approved wording is sent.</p>
+      ${tpl?.note && html`<p>${tpl.note}</p>`}
+      <${Table} head=${['Template', 'Message', 'Buttons', 'Meta status', '']} empty="Loading" rows=${(tpl?.rows || []).filter(r => r.lang === lang).map(r => html`<tr key=${r.name}>
+        <td>${r.name}</td><td>${r.body}</td><td>${r.buttons.join(', ')}</td><td>${r.status}</td>
+        <td><button onClick=${async () => { try { await api('/templates/submit', {name: r.name, lang}); reloadTpl(); } catch (_) {} }}>Send to Meta</button></td></tr>`)} /></div>
+    <h3>All message wording</h3>
+    <p>Keep the placeholders in curly brackets exactly as they are. Changes apply to chat replies at once.</p>
+    ${(rows || []).filter(r => r.lang === lang).map(card)}`;
+}
+
+function Privacy() {
+  const [requests, reload] = useLoad('/requests', 30000);
+  const [backups, reloadBackups] = useLoad('/backups');
+  const [busy, setBusy] = useState(false);
+  return html`<div className="card"><h3>Patient privacy requests</h3>
+      <p>Answer each by its due date. Copies and erasure are on the patient's page under Patients.</p>
+      <${Table} head=${['Ref', 'Request', 'Patient', 'Due', 'State', '']} empty="No requests"
+        rows=${(requests || []).map(r => html`<tr key=${r.id}><td>P${String(r.id).padStart(4, '0')}</td><td>${r.kind}</td>
+          <td>${r.names || ''}<br /><small>${tel(r.phone)}</small></td><td>${r.due}</td><td>${r.status}${r.note ? ': ' + r.note : ''}</td>
+          <td>${r.status === 'open' && html`<button onClick=${async () => { const note = prompt('What was done?');
+            if (note) { try { await api(`/requests/${r.id}/close`, {note}); reload(); } catch (_) {} } }}>Close</button>`}</td></tr>`)} /></div>
+    <div className="card"><h3>Backups</h3>
+      <p>Taken daily at 2 am and encrypted. The last 14 are kept. Download one regularly and keep it somewhere safe.</p>
+      <div className="row"><button className="primary" disabled=${busy} onClick=${async () => { setBusy(true); try { await api('/backups', {}); reloadBackups(); } catch (_) {} setBusy(false); }}>Back up now</button></div>
+      <${Table} head=${['Taken', 'Size', '']} empty="No backups yet" rows=${(backups || []).map(b => html`<tr key=${b.id}>
+        <td>${when(b.ts)}</td><td>${Math.ceil(b.bytes / 1024)} KB</td><td><a href=${`/api/backups/${b.id}`}>Download</a></td></tr>`)} /></div>`;
+}
+
 const TABS = [['Today', Today, 'all'], ['Calendar', Calendar, 'all'], ['Patients', Patients, 'all'], ['Inbox', Inbox, 'desk'],
-  ['Billing', Billing, 'desk'], ['Settings', Settings, 'admin'], ['Reports', Reports, 'admin']];
+  ['Billing', Billing, 'desk'], ['Settings', Settings, 'admin'], ['Messages', Messages, 'admin'],
+  ['Privacy', Privacy, 'admin'], ['Reports', Reports, 'admin']];
 
 function Desk({me}) {
   const [tab, setTab] = useState('Today');
